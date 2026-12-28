@@ -16,7 +16,7 @@ def get_setting(name: str, default: str = "") -> str:
 
 GEMINI_API_KEY = get_setting("GEMINI_API_KEY")
 TAVILY_API_KEY = get_setting("TAVILY_API_KEY")
-GEMINI_MODEL = get_setting("GEMINI_MODEL", "gemini/gemini-2.5-flash")
+GEMINI_MODEL = get_setting("GEMINI_MODEL", "gemini/gemini-3.5-flash")
 
 
 def configure_environment() -> None:
