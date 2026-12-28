@@ -1,153 +1,164 @@
-"""Streamlit user interface. Run with:  streamlit run app.py"""
-import html
+"""Streamlit user interface for TravelMate AI."""
+from __future__ import annotations
+
 import re
-import time
-
 import streamlit as st
-from markdown_it import MarkdownIt
+import folium
+from streamlit_folium import st_folium
 
-from research_agent import DEPTHS, ResearchError, research
+from agents import get_travel_response
+from config import GEMINI_API_KEY, TAVILY_API_KEY
+from memory import (
+    add_message,
+    clear_memory,
+    get_history,
+    initialize_memory,
+)
+from tools import find_destination_coordinates
 
-st.set_page_config(page_title="Research Agent", page_icon="🔭", layout="centered")
 
-st.markdown(
-    """
-<style>
-.block-container {max-width: 860px; padding-top: 4.5rem;}
-.hero {padding: 2.4rem 2rem; border-radius: 22px; text-align: center; margin-bottom: 1.4rem;
-       background: linear-gradient(135deg,#4f46e5 0%,#7c3aed 50%,#db2777 100%);
-       box-shadow: 0 18px 40px rgba(124,58,237,.35);}
-.hero h1 {color:#fff; font-size:2.5rem; margin:0; padding:0;}
-.hero p  {color:#f3e8ff; margin:.6rem 0 0; font-size:1.05rem;}
-div.stButton > button, div.stDownloadButton > button, div.stFormSubmitButton > button
-  {border-radius: 12px; font-weight: 600; transition: transform .15s;}
-div.stButton > button:hover, div.stFormSubmitButton > button:hover {transform: translateY(-2px);}
-[data-testid="stMetric"] {background: rgba(124,58,237,.10); border-radius: 14px; padding: .8rem 1rem;}
-</style>
-<div class="hero">
-  <h1>🔭 AI Research Agent</h1>
-  <p>Type a topic. The agent searches the web and writes a sourced report.</p>
-</div>
-""",
-    unsafe_allow_html=True,
+st.set_page_config(
+    page_title="TravelMate AI",
+    page_icon="✈️",
+    layout="wide",
 )
 
+st.markdown("""
+<style>
+@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&display=swap');
+html, body, [class*="css"] { font-family: 'DM Sans', sans-serif; }
+.main .block-container { max-width: 1150px; padding-top: 1.5rem; }
+.travel-hero {
+  padding: 1.35rem 1.5rem; border-radius: 18px;
+  background: linear-gradient(120deg, #102b46, #176b75);
+  color: white; margin-bottom: 1.2rem;
+}
+.travel-hero h1 { color: white; margin: 0; }
+.travel-hero p { color: #e2f2f2; margin: .35rem 0 0; }
+</style>
+""", unsafe_allow_html=True)
 
-@st.cache_resource
-def shared_cache() -> dict:
-    """Finished reports, shared by all visitors, to save free-tier quota."""
-    return {}
+initialize_memory()
 
+st.markdown("""
+<div class="travel-hero">
+  <h1>✈️ TravelMate AI</h1>
+  <p>Your AI companion for destinations, weather, and personalized travel plans.</p>
+</div>
+""", unsafe_allow_html=True)
 
-def app_key() -> str:
-    try:
-        return st.secrets.get("GEMINI_API_KEY", "")
-    except Exception:  # no secrets file yet
-        return ""
+with st.sidebar:
+    st.title("🧭 Travel workspace")
+    st.caption("Conversation memory stays in this browser session.")
+    if st.button("＋ New conversation", use_container_width=True):
+        clear_memory()
+        st.rerun()
 
+    st.divider()
+    st.subheader("API status")
+    st.write(("🟢" if GEMINI_API_KEY else "🔴") + " Gemini API")
+    st.write(("🟢" if TAVILY_API_KEY else "🔴") + " Tavily API")
+    st.caption("Open-Meteo does not need an API key.")
 
-def to_html(title: str, markdown_text: str) -> str:
-    body = MarkdownIt("commonmark", {"html": False}).enable("table").render(markdown_text)
-    return (
-        "<!doctype html><html><head><meta charset='utf-8'>"
-        f"<title>{html.escape(title)}</title><style>body{{font-family:system-ui;max-width:760px;"
-        "margin:40px auto;padding:0 20px;line-height:1.65}h1,h2{color:#4f46e5}"
-        "table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:6px}</style>"
-        f"</head><body>{body}</body></html>"
+    st.divider()
+    st.subheader("Try an example")
+    examples = [
+        "Plan a 3-day trip to Lahore focused on history and food.",
+        "Find famous attractions in Istanbul.",
+        "Check the weather in Murree.",
+        "Make my itinerary more budget-friendly.",
+    ]
+    for example in examples:
+        if st.button(example, use_container_width=True):
+            st.session_state.pending_prompt = example
+            st.rerun()
+
+    st.divider()
+    st.caption("CrewAI · Gemini · Tavily · Open-Meteo · Folium")
+
+# Display previous messages.
+for message in get_history():
+    with st.chat_message(message["role"]):
+        st.markdown(message["content"])
+
+if not GEMINI_API_KEY:
+    st.warning(
+        "Gemini API key is missing. Add GEMINI_API_KEY in Streamlit Secrets "
+        "before sending a message."
+    )
+if not TAVILY_API_KEY:
+    st.info(
+        "Tavily is not configured. Add TAVILY_API_KEY to enable destination web search. "
+        "Weather and itinerary tools can still work."
     )
 
+prompt = st.chat_input("Where would you like to travel?")
+if "pending_prompt" in st.session_state:
+    prompt = st.session_state.pop("pending_prompt")
 
-# ---------- Sidebar ----------
-with st.sidebar:
-    st.header("⚙️ Settings")
-    depth = st.radio("Research depth", list(DEPTHS), index=1,
-                     help="Deeper research is slower and uses more free quota.")
-    language = st.selectbox("Report language", ["English", "Urdu", "Arabic", "Spanish", "French"])
-    recency = st.selectbox("Sources from", ["Any time", "Past year", "Past month", "Past week"])
-    with st.expander("🔑 Use your own Gemini key"):
-        own_key = st.text_input("API key", type="password",
-                                help="Optional. Used only for your session.")
-        st.markdown("[Get a free key](https://aistudio.google.com/apikey)")
+if prompt:
+    add_message("user", prompt)
+    with st.chat_message("user"):
+        st.markdown(prompt)
 
-# ---------- Input ----------
-st.session_state.setdefault("topic", "")
-st.session_state.setdefault("history", [])
-
-st.caption("Try an example:")
-examples = ["AI agents in healthcare", "Solar energy in Pakistan", "Future of remote work"]
-for column, example in zip(st.columns(len(examples)), examples):
-    if column.button(example, width="stretch"):
-        st.session_state.topic = example
-
-with st.form("research_form"):
-    topic = st.text_area("Research topic", key="topic", max_chars=300,
-                         placeholder="e.g. How is AI changing education in 2026?")
-    submitted = st.form_submit_button("🚀 Start research", type="primary",
-                                      width="stretch")
-
-# ---------- Run ----------
-if submitted:
-    topic = " ".join(topic.split())
-    api_key = own_key.strip() or app_key()
-    timelimit = {"Any time": None, "Past year": "y", "Past month": "m", "Past week": "w"}[recency]
-    cache_key = (topic.lower(), depth, language, timelimit)
-    cache = shared_cache()
-    cached = cache.get(cache_key)
-
-    if len(topic) < 5:
-        st.warning("Please enter a topic of at least 5 characters.")
-    elif cached and time.time() - cached["created"] < 6 * 3600:
-        st.session_state.history.insert(0, cached)
-        st.toast("Loaded a recent report on this topic.", icon="⚡")
-    elif not api_key:
-        st.error("No API key found. Add GEMINI_API_KEY to your Streamlit secrets, "
-                 "or paste your own key in the sidebar.")
+    if not GEMINI_API_KEY:
+        answer = "Please configure GEMINI_API_KEY in Streamlit Secrets, then try again."
+        with st.chat_message("assistant"):
+            st.error(answer)
     else:
-        started = time.time()
-        with st.status("Your agent is working...", expanded=True) as status:
-            st.write("This usually takes a few minutes. Please keep this tab open.")
-            try:
-                result = research(topic, api_key, depth, language, timelimit, on_status=st.write)
-            except ResearchError as error:
-                status.update(label="Research stopped", state="error")
-                st.error(str(error))
-            else:
-                result.update(topic=topic, seconds=int(time.time() - started),
-                              created=time.time())
-                if len(cache) >= 100:
-                    cache.clear()
-                cache[cache_key] = result
-                st.session_state.history.insert(0, result)
-                status.update(label="Report ready!", state="complete", expanded=False)
+        try:
+            with st.chat_message("assistant"):
+                with st.status("TravelMate is working on your request…", expanded=False):
+                    answer = get_travel_response(prompt)
+                st.markdown(answer)
+        except Exception as exc:
+            answer = (
+                "I couldn't complete that request. Check your Gemini API key, model "
+                "access, and installed package versions, then try again.\n\n"
+                f"Technical detail: `{type(exc).__name__}: {exc}`"
+            )
+            with st.chat_message("assistant"):
+                st.error(answer)
 
-# ---------- Results ----------
-history = st.session_state.history
-if history:
-    with st.sidebar:
-        st.header("🕘 This session")
-        choice = st.radio("Reports", range(len(history)),
-                          format_func=lambda i: history[i]["topic"][:40],
-                          key=f"pick_{len(history)}", label_visibility="collapsed")
-    item = history[choice]
+    add_message("assistant", answer)
 
-    a, b, c = st.columns(3)
-    a.metric("Words", len(item["report"].split()))
-    b.metric("Sources found", len(item["sources"]))
-    c.metric("Time", f"{item['seconds']}s")
-    st.caption(f"Written by `{item['model']}`. AI can make mistakes: check important facts.")
+    # Lightweight destination tracking for the map.
+    if re.search(r"\b(plan|itinerary|trip|travel)\b", prompt, re.I):
+        match = re.search(
+            r"\b(?:to|in|for)\s+([A-Z][A-Za-zÀ-ÿ.' -]{1,45}?)"
+            r"(?=\s+(?:focused|with|for|from|starting|on)\b|[,!?\.]|$)",
+            prompt,
+        )
+        if match:
+            st.session_state.active_destination = match.group(1).strip(" .,!?")
+            st.rerun()
 
-    report_tab, sources_tab = st.tabs(["📄 Report", "🔗 All sources searched"])
-    with report_tab:
-        with st.container(border=True):
-            st.markdown(item["report"])
-    with sources_tab:
-        for url, title in item["sources"].items():
-            clean = re.sub(r"[\[\]]", "", title)
-            st.markdown(f"- [{clean}](<{url}>)")
-
-    name = re.sub(r"[^A-Za-z0-9]+", "-", item["topic"]).strip("-")[:50] or "report"
-    left, right = st.columns(2)
-    left.download_button("⬇️ Markdown", item["report"], f"{name}.md", "text/markdown",
-                         width="stretch")
-    right.download_button("⬇️ Web page (print to PDF)", to_html(item["topic"], item["report"]),
-                          f"{name}.html", "text/html", width="stretch")
+destination = st.session_state.active_destination
+if destination:
+    with st.expander(f"🗺️ Destination map: {destination}", expanded=False):
+        location = find_destination_coordinates(destination)
+        if location:
+            latitude, longitude, label = location
+            map_object = folium.Map(
+                location=[latitude, longitude],
+                zoom_start=12,
+                control_scale=True,
+            )
+            folium.Marker(
+                [latitude, longitude],
+                tooltip=label,
+                popup=label,
+                icon=folium.Icon(color="green", icon="plane", prefix="fa"),
+            ).add_to(map_object)
+            st_folium(
+                map_object,
+                use_container_width=True,
+                height=420,
+                returned_objects=[],
+            )
+            st.caption(
+                "This map marks the destination center, not individual attraction pins. "
+                "Verify exact places and routes before travelling."
+            )
+        else:
+            st.caption("Could not locate this destination on the map.")
